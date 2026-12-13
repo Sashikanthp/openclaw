@@ -1,55 +1,76 @@
 import fs from "node:fs";
 import os from "node:os";
 import { z } from "zod";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { getFileLockProcessStartTime } from "../shared/pid-alive.js";
 import { safeParseJsonWithSchema } from "../utils/zod-parse.js";
-import { isContainerEnvironment } from "./container-environment.js";
-import { readProcessMachineIdentity } from "./current-machine-identity.js";
-import { isTruthyEnvValue } from "./env.js";
-import { isLockOwnerDefinitelyStale } from "./stale-lock-file.js";
-import { managedHandoffBootSchema } from "./update-managed-service-handoff-boot-schema.js";
 import { createManagedHandoffBootIdentityReader } from "./update-managed-service-handoff-boot.js";
+import { managedHandoffBootSchema } from "./update-managed-service-handoff-schema.js";
 
+// Sidecar mtime is the cross-namespace heartbeat; payload bytes and ownership stay immutable.
+// Owners renew every 15 seconds and forfeit foreign-namespace custody after 90 seconds.
 export const GATEWAY_OWNER_HEARTBEAT_MS = 15_000;
 export const GATEWAY_OWNER_HEARTBEAT_STALE_MS = 90_000;
 
 const [uuidBoot, windowsBoot, freebsdBoot] = managedHandoffBootSchema.options;
 const host = z.string().min(1);
-export const MachineIdentitySchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const windowsFallbackIdentity = z.string().regex(/^fallback-pid-start:\d+:\d+$/);
+const windowsNamespace = windowsBoot.extend({
+  host,
+  identity: z.union([windowsBoot.shape.identity, windowsFallbackIdentity]),
+});
 export const GatewayProcessNamespaceSchema = z.discriminatedUnion("platform", [
   uuidBoot.extend({ host, platform: z.literal("linux"), pidNsInode: z.string().min(1) }),
   uuidBoot.extend({ host, platform: z.literal("darwin") }),
-  windowsBoot.extend({ host, identity: windowsBoot.shape.identity.optional() }),
+  windowsNamespace,
   freebsdBoot.extend({ host }),
 ]);
 type ProcessNamespace = z.infer<typeof GatewayProcessNamespaceSchema>;
-let processNamespace: { platform: NodeJS.Platform; value: ProcessNamespace | null } | undefined;
+let processNamespace: { platform: NodeJS.Platform; value: ProcessNamespace } | undefined;
+let processNamespaceFailure: { platform: NodeJS.Platform; at: number } | undefined;
+const log = createSubsystemLogger("gateway");
 
-export function readGatewayLockProcessNamespace(): ProcessNamespace | null {
-  if (
-    processNamespace?.platform === process.platform &&
-    (processNamespace.value !== null ||
-      (process.platform !== "linux" && process.platform !== "android"))
-  ) {
+/** Cache successful identities; failed probes retry only when lock acquisition requests it. */
+export function readGatewayLockProcessNamespace(
+  options: { retryFailedProbe?: boolean } = {},
+): ProcessNamespace | null {
+  if (processNamespace?.platform === process.platform) {
     return processNamespace.value;
   }
+  if (processNamespaceFailure?.platform === process.platform && !options.retryFailedProbe) {
+    return null;
+  }
   try {
-    const boot =
-      process.platform === "win32"
-        ? { platform: "win32" as const }
-        : createManagedHandoffBootIdentityReader(process.env)();
+    const boot = createManagedHandoffBootIdentityReader(process.env)();
     const value = GatewayProcessNamespaceSchema.parse({
       host: os.hostname(),
       ...boot,
       ...(boot.platform === "linux"
-        ? {
-            pidNsInode: fs.readlinkSync("/proc/self/ns/pid").match(/^pid:\[(\d+)\]$/u)?.[1],
-          }
+        ? { pidNsInode: fs.statSync("/proc/self/ns/pid", { bigint: true }).ino.toString() }
         : {}),
     });
-    processNamespace = { platform: process.platform, value };
+    processNamespace = { platform: value.platform, value };
     return value;
-  } catch {
-    processNamespace = { platform: process.platform, value: null };
+  } catch (error) {
+    if (process.platform === "win32") {
+      const startTime = getFileLockProcessStartTime(process.pid, process.env, 1000);
+      if (startTime !== null) {
+        const value = GatewayProcessNamespaceSchema.parse({
+          host: os.hostname(),
+          platform: "win32",
+          identity: `fallback-pid-start:${process.pid}:${startTime}`,
+        });
+        processNamespace = { platform: value.platform, value };
+        log.warn(
+          `Windows boot identity unavailable; using PID/process-start fallback for Gateway lock ownership: ${String(error)}`,
+        );
+        return value;
+      }
+      log.error(
+        `Windows boot identity and process-start fallback unavailable; Gateway lock namespace identity is unverified: ${String(error)}`,
+      );
+    }
+    processNamespaceFailure = { platform: process.platform, at: Date.now() };
     return null;
   }
 }
@@ -59,32 +80,21 @@ type GatewayLockHolder = Partial<Pick<LockPayload, "pid" | "processNamespace">> 
   heartbeatAt?: number;
 };
 
-export function readLockHeartbeat(lockPath: string): number | undefined {
-  try {
-    return fs.statSync(lockPath).mtimeMs;
-  } catch {
-    return undefined;
-  }
-}
-
-function isForeignLinuxNamespace(
-  owner: ProcessNamespace | undefined | null,
-  current: ProcessNamespace | null,
-) {
-  return (
-    owner?.platform === "linux" &&
-    current?.platform === "linux" &&
-    (owner.host !== current.host || owner.pidNsInode !== current.pidNsInode)
-  );
-}
-
+/** Diagnostic facts never grant ownership; callers still classify the recorded holder. */
 export function describeGatewayLockHolder(
   holder: GatewayLockHolder,
   lockPath?: string,
-  localState?: "live" | "unknown" | "unverifiable",
+  localState?: "live" | "unknown",
 ) {
   const namespace = GatewayProcessNamespaceSchema.safeParse(holder.processNamespace).data;
-  const heartbeatAt = (lockPath ? readLockHeartbeat(lockPath) : undefined) ?? holder.heartbeatAt;
+  let heartbeatAt = holder.heartbeatAt;
+  if (lockPath) {
+    try {
+      heartbeatAt = fs.statSync(lockPath).mtimeMs;
+    } catch {
+      // Preserve the refusal when the heartbeat cannot be inspected.
+    }
+  }
   const ageMs = heartbeatAt === undefined ? undefined : Date.now() - heartbeatAt;
   const location = `${namespace?.host ?? holder.host ?? "unknown host"}${namespace?.platform === "linux" ? `/pid-ns ${namespace.pidNsInode}` : ""}`;
   const action =
@@ -92,119 +102,81 @@ export function describeGatewayLockHolder(
       ? `The holder ${holder.pid} is alive on this host, stop it first`
       : localState === "unknown"
         ? "Stop the holder before retrying"
-        : localState === "unverifiable"
-          ? "Confirm that no Gateway using this state runs on this host or in a container sharing it"
-          : "Run this command inside the Gateway container or with a shared PID namespace";
+        : `wait ${Math.max(1, Math.floor((GATEWAY_OWNER_HEARTBEAT_STALE_MS - (ageMs ?? 0)) / 1000) + 1)} s and retry`;
   return `holder ${holder.pid ?? "unknown"} at ${location}, last renewed ${ageMs === undefined ? "at an unknown time" : `${Math.max(0, Math.floor(ageMs / 1000))} s ago`}. ${action}.`;
 }
 
 export class GatewayLockNamespaceError extends Error {
-  readonly heartbeatAgeMs?: number;
-  readonly legacyLock: boolean;
-
   constructor(holder: GatewayLockHolder, lockPath?: string) {
-    const legacyLock = process.platform === "linux" && holder.processNamespace === undefined;
     super(
-      `cannot verify Gateway ownership from this process${lockPath ? ` at ${lockPath}` : ""}. ${
-        legacyLock
-          ? `Legacy holder ${holder.pid ?? "unknown"} has no PID namespace evidence. It may already have stopped. Independently verify that no Gateway using this state is running on this host or in any sharing container. If the lock remains, use a current OpenClaw CLI with the same state and profile. Run \`openclaw gateway recover-lock --json\`, then \`openclaw gateway recover-lock --confirm <confirmation> --json\` with the returned confirmation. Retry the original command afterward.`
-          : describeGatewayLockHolder(holder, lockPath)
-      }`,
+      `cannot verify Gateway ownership from this process (different PID namespace); the owner heartbeat is fresh — run this command inside the Gateway container or with a shared PID namespace. If the previous Gateway stopped, wait up to 90 seconds after its last heartbeat. ${describeGatewayLockHolder(holder, lockPath)}`,
     );
     this.name = "GatewayLockNamespaceError";
-    this.legacyLock = legacyLock;
-    const owner = GatewayProcessNamespaceSchema.safeParse(holder.processNamespace).data;
-    if (isForeignLinuxNamespace(owner, readGatewayLockProcessNamespace())) {
-      const heartbeatAt = lockPath ? readLockHeartbeat(lockPath) : holder.heartbeatAt;
-      if (heartbeatAt !== undefined) {
-        this.heartbeatAgeMs = Math.max(0, Date.now() - heartbeatAt);
-      }
-    }
   }
 }
 
+/** Qualify PID evidence before any local process probe or same-PID authority shortcut. */
+export function classifyGatewayLockProcessNamespace(
+  value: unknown,
+  lockPath?: string,
+): "same" | "dead" | "unknown" {
+  return classifyGatewayOwnerProcessNamespace(value, {
+    readHeartbeatAt: () => (lockPath ? fs.statSync(lockPath).mtimeMs : undefined),
+  });
+}
+
+/** File locks and SQLite leases share one boot/namespace and heartbeat policy. */
 export function classifyGatewayOwnerProcessNamespace(
   value: unknown,
-  options: {
-    ownerHost?: string;
-    machineIdentity?: unknown;
-    readGatewayHeartbeat?: () => number | undefined;
-  } = {},
+  options: { readHeartbeatAt?: () => number | undefined; ownerHost?: string } = {},
 ): "same" | "dead" | "unknown" {
+  // Legacy local records or comparable boot/namespace identity: existing PID rules.
+  // Different boot on the same host: dead.
+  // Foreign/unreadable namespace: heartbeat >90s old => dead; otherwise unknown/preserve.
   const owner = GatewayProcessNamespaceSchema.safeParse(value).data;
-  if (!owner || (options.ownerHost !== undefined && options.ownerHost !== owner.host)) {
-    return "unknown";
+  const ownerHost = owner?.host ?? options.ownerHost;
+  const foreignHost = ownerHost !== undefined && ownerHost !== os.hostname();
+  if (value === undefined && !foreignHost) {
+    return "same";
   }
   const current = readGatewayLockProcessNamespace();
-  if (!current) {
-    return "unknown";
-  }
-  if (owner.platform !== current.platform) {
-    return "unknown";
-  }
-  if (
-    options.readGatewayHeartbeat &&
-    owner.platform === "linux" &&
-    current.platform === "linux" &&
-    isTruthyEnvValue(process.env.OPENCLAW_GATEWAY_REQUIRE_NAMESPACE_PROOF) &&
-    (owner.identity !== current.identity || isForeignLinuxNamespace(owner, current))
-  ) {
-    return "unknown";
-  }
-  if (options.readGatewayHeartbeat && isForeignLinuxNamespace(owner, current)) {
+  if (owner && current) {
     if (
+      owner.platform === current.platform &&
       owner.host === current.host &&
-      /^[a-f0-9]{12}$/u.test(current.host) &&
-      isContainerEnvironment()
+      owner.identity !== current.identity
     ) {
       return "dead";
     }
-    const heartbeatAt = options.readGatewayHeartbeat();
-    if (heartbeatAt !== undefined && Date.now() - heartbeatAt > GATEWAY_OWNER_HEARTBEAT_STALE_MS) {
-      return "dead";
+    if (
+      owner.platform === current.platform &&
+      owner.identity === current.identity &&
+      (owner.platform !== "linux" ||
+        (current.platform === "linux" && owner.pidNsInode === current.pidNsInode))
+    ) {
+      return "same";
     }
+  } else if (process.platform !== "linux" && !foreignHost) {
+    return "same";
   }
-  if (owner.platform === "darwin" && options.machineIdentity !== undefined) {
-    const machine = MachineIdentitySchema.safeParse(options.machineIdentity).data;
-    const currentMachine = readProcessMachineIdentity();
-    if (machine && currentMachine) {
-      if (machine !== currentMachine) {
-        return "unknown";
-      }
-      if (owner.identity !== current.identity) {
-        return "dead";
-      }
-    }
-  }
-  const sameDarwinBoot =
-    owner.platform === "darwin" &&
-    current.platform === "darwin" &&
-    owner.identity === current.identity;
-  if (owner.host !== current.host && !sameDarwinBoot) {
+  try {
+    const heartbeatAt = options.readHeartbeatAt?.();
+    return heartbeatAt !== undefined && Date.now() - heartbeatAt > GATEWAY_OWNER_HEARTBEAT_STALE_MS
+      ? "dead"
+      : "unknown";
+  } catch {
     return "unknown";
   }
-  if (owner.platform === "win32") {
-    return "same";
-  }
-  if (owner.identity !== current.identity) {
-    return "dead";
-  }
-  if (
-    owner.platform !== "linux" ||
-    (current.platform === "linux" && owner.pidNsInode === current.pidNsInode)
-  ) {
-    return "same";
-  }
-  return "unknown";
 }
 
-export const LockPayloadSchema = z.object({
+const LockPayloadSchema = z.object({
   pid: z.number(),
   ownerId: z.string().min(1).optional(),
+  /** A cold opener may wait for this transient owner, never enter while it is held. */
   stateOwnerKind: z.literal("schema").optional(),
+  /** Present when Gateway cron writes use the dynamic-default ownership projection. */
   cronOwnerProjection: z.literal("dynamic-default-v1").optional(),
   createdAt: z.string(),
-  startupPhase: z.literal("starting").optional(),
   configPath: z.string(),
   port: z.number().int().min(1).max(65_535).optional(),
   role: z
@@ -212,50 +184,12 @@ export const LockPayloadSchema = z.object({
     .optional(),
   stateDir: z.string().optional(),
   startTime: z.number().optional(),
-  parentPid: z.number().int().positive().optional(),
-  parentStartTime: z.number().optional(),
+  // Null records an unavailable identity; absent fields retain legacy PID recovery.
   processNamespace: GatewayProcessNamespaceSchema.nullable().optional(),
-  pidNsInitStartTicks: z.number().int().nonnegative().optional(),
-  machineIdentity: MachineIdentitySchema.nullable().optional(),
 });
 
 export type LockPayload = z.infer<typeof LockPayloadSchema>;
-export type GatewayLockIdentity = {
-  pid: number;
-  stateDir?: string;
-  ownerId?: string;
-  cronOwnerProjection?: "dynamic-default-v1";
-  createdAt: string;
-  port: number;
-  startTime?: number;
-};
-
-export function isSameGatewayLockIdentity(
-  previous: GatewayLockIdentity,
-  current: GatewayLockIdentity,
-): boolean {
-  if (previous.ownerId && current.ownerId) {
-    return previous.ownerId === current.ownerId;
-  }
-  return (
-    previous.pid === current.pid &&
-    previous.createdAt === current.createdAt &&
-    previous.startTime === current.startTime
-  );
-}
-
 export type GatewayLockRole = NonNullable<LockPayload["role"]>;
-
-export function isGatewayMaintenanceParentStale(owner: LockPayload | null): boolean {
-  return (
-    owner?.role === "sqlite-maintenance" &&
-    owner.parentPid !== undefined &&
-    ((owner.pid === process.pid && process.ppid !== owner.parentPid) ||
-      isLockOwnerDefinitelyStale({
-        payload: { pid: owner.parentPid, starttime: owner.parentStartTime },
-      }))
-  );
-}
 
 export function parseGatewayLockPayload(raw: string): LockPayload | null {
   return safeParseJsonWithSchema(LockPayloadSchema, raw);
