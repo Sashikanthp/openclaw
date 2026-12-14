@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import { z } from "zod";
+import { writeConsoleDiagnosticWarning } from "../logging/json-console-line.js";
+import { getFileLockProcessStartTime } from "../shared/pid-alive.js";
 import { safeParseJsonWithSchema } from "../utils/zod-parse.js";
 import { isContainerEnvironment } from "./container-environment.js";
 import { readProcessMachineIdentity } from "./current-machine-identity.js";
@@ -18,7 +20,13 @@ export const MachineIdentitySchema = z.string().regex(/^[a-f0-9]{64}$/u);
 export const GatewayProcessNamespaceSchema = z.discriminatedUnion("platform", [
   uuidBoot.extend({ host, platform: z.literal("linux"), pidNsInode: z.string().min(1) }),
   uuidBoot.extend({ host, platform: z.literal("darwin") }),
-  windowsBoot.extend({ host, identity: windowsBoot.shape.identity.optional() }),
+  windowsBoot.extend({
+    host,
+    identity: z
+      .string()
+      .regex(/^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z|fallback-pid-start:\d+:\d+)$/u)
+      .optional(),
+  }),
   freebsdBoot.extend({ host }),
 ]);
 type ProcessNamespace = z.infer<typeof GatewayProcessNamespaceSchema>;
@@ -33,10 +41,7 @@ export function readGatewayLockProcessNamespace(): ProcessNamespace | null {
     return processNamespace.value;
   }
   try {
-    const boot =
-      process.platform === "win32"
-        ? { platform: "win32" as const }
-        : createManagedHandoffBootIdentityReader(process.env)();
+    const boot = createManagedHandoffBootIdentityReader(process.env)();
     const value = GatewayProcessNamespaceSchema.parse({
       host: os.hostname(),
       ...boot,
@@ -49,6 +54,22 @@ export function readGatewayLockProcessNamespace(): ProcessNamespace | null {
     processNamespace = { platform: process.platform, value };
     return value;
   } catch {
+    if (process.platform === "win32") {
+      const startTime = getFileLockProcessStartTime(process.pid, process.env);
+      if (typeof startTime === "number" && Number.isFinite(startTime)) {
+        const identity = `fallback-pid-start:${process.pid}:${startTime}`;
+        writeConsoleDiagnosticWarning(
+          "Gateway boot identity probe failed on Windows; using process PID/start-time fallback identity.",
+        );
+        const value = GatewayProcessNamespaceSchema.parse({
+          host: os.hostname(),
+          platform: "win32",
+          identity,
+        });
+        processNamespace = { platform: process.platform, value };
+        return value;
+      }
+    }
     processNamespace = { platform: process.platform, value: null };
     return null;
   }

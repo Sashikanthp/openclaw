@@ -460,6 +460,7 @@ export async function acquireGatewayLock(
   }
   let databaseFailure: { error: unknown } | undefined;
   let waited = false;
+  let windowsNamespaceRetryCount = 0;
   const onWait = opts.onWait ?? writeConsoleDiagnosticWarning;
   let contendedLockPath: string | undefined;
   let projection: GatewayStateProjection | undefined;
@@ -535,7 +536,12 @@ export async function acquireGatewayLock(
             error instanceof GatewayLockNamespaceError &&
             (role === "gateway" || role === "sqlite-maintenance")
           ) {
-            const remaining = Math.min(deadlineMs, heartbeatDeadlineMs) - now();
+            const windowsNamespaceProbe =
+              opts.platform === "win32" ||
+              (opts.platform === undefined && process.platform === "win32");
+            const remaining =
+              (windowsNamespaceProbe ? deadlineMs : Math.min(deadlineMs, heartbeatDeadlineMs)) -
+              now();
             const age = error.heartbeatAgeMs;
             if (remaining <= 0) {
               return false;
@@ -548,6 +554,11 @@ export async function acquireGatewayLock(
               );
             }
             waited = true;
+            if (windowsNamespaceProbe) {
+              const delays = [1_000, 5_000, 30_000, 5 * 60_000];
+              const delayMs = delays[Math.min(windowsNamespaceRetryCount++, delays.length - 1)] ?? delays[delays.length - 1]!;
+              return { delayMs: Math.min(delayMs, remaining) };
+            }
             return { delayMs: Math.min(5_000, remaining) };
           }
           if (!(error instanceof GatewayStateOwnerContentionError)) {

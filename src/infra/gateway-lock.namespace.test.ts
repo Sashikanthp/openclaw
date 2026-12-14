@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+﻿import { spawnSync } from "node:child_process";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -254,7 +254,7 @@ describe("gateway lock namespaces", () => {
     });
   });
 
-  it("uses native process identity for local Windows owners without a boot probe", async () => {
+  it("uses fallback process identity for local Windows owners without a boot probe", async () => {
     const platform = "win32";
     const mockedPlatform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const boot = vi.spyOn(bootReader, "createManagedHandoffBootIdentityReader");
@@ -268,7 +268,11 @@ describe("gateway lock namespaces", () => {
       throw new Error("Windows boot observation unavailable");
     });
     const namespace = readGatewayLockProcessNamespace();
-    expect(namespace).toEqual({ host: os.hostname(), platform });
+    expect(namespace).toMatchObject({
+      host: os.hostname(),
+      platform,
+      identity: expect.stringMatching(/^fallback-pid-start:\d+:\d+$/u),
+    });
     for (const [processNamespace, comparable] of [
       [undefined, false],
       [null, false],
@@ -308,6 +312,110 @@ describe("gateway lock namespaces", () => {
       await expect(resolveGatewayOwnerStatus(process.pid, payload, platform)).resolves.toBe(
         comparable ? "dead" : "unknown",
       );
+    }
+  });
+
+  it("uses a PID/start-time fallback identity and warns when the Windows boot probe fails", () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const boot = vi.spyOn(bootReader, "createManagedHandoffBootIdentityReader");
+    boot.mockReturnValue(() => ({
+      platform: "darwin",
+      identity: "01234567-89ab-cdef-0123-456789abcdef",
+    }));
+    readGatewayLockProcessNamespace();
+    platform.mockReturnValue("win32");
+    boot.mockReturnValue(() => {
+      throw new Error("Windows boot observation unavailable");
+    });
+    vi.spyOn(processIdentity, "getFileLockProcessStartTime").mockReturnValue(12345);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(readGatewayLockProcessNamespace()).toEqual({
+      host: os.hostname(),
+      platform: "win32",
+      identity: `fallback-pid-start:${process.pid}:12345`,
+    });
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining("boot identity probe failed"));
+  });
+
+  it("uses Windows namespace retry backoff of 1s, 5s, 30s, and 5m", async () => {
+    const env = await makeEnv();
+    const paths = resolveGatewayLockPaths(env, resolveTestLockDir(env));
+    await fs.mkdir(path.dirname(paths.ownerLockPath), { recursive: true });
+    await fs.writeFile(
+      paths.ownerLockPath,
+      JSON.stringify({
+        pid: 2_147_483_647,
+        createdAt: new Date().toISOString(),
+        configPath: paths.configPath,
+        processNamespace: {
+          host: os.hostname(),
+          platform: "win32",
+          identity: "2026-10-17T00:00:00.0000000Z",
+        },
+      }),
+    );
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const boot = vi.spyOn(bootReader, "createManagedHandoffBootIdentityReader");
+    boot.mockReturnValue(() => ({
+      platform: "darwin",
+      identity: "01234567-89ab-cdef-0123-456789abcdef",
+    }));
+    readGatewayLockProcessNamespace();
+    platform.mockReturnValue("win32");
+    boot.mockReturnValue(() => {
+      throw new Error("Windows boot observation unavailable");
+    });
+    vi.spyOn(processIdentity, "getFileLockProcessStartTime").mockReturnValue(null);
+    const delays: number[] = [];
+    let elapsed = 0;
+    await expect(
+      acquireForTest(env, {
+        platform: "win32",
+        timeoutMs: 336_000,
+        now: () => elapsed,
+        sleep: async (ms) => {
+          delays.push(ms);
+          elapsed += ms;
+        },
+      }),
+    ).rejects.toThrow("cannot verify Gateway ownership");
+    expect(delays).toEqual([1_000, 5_000, 30_000, 300_000]);
+  });
+
+  it("reclaims a stale Windows lock carrying a fallback identity", async () => {
+    const env = await makeEnv();
+    const paths = resolveGatewayLockPaths(env, resolveTestLockDir(env));
+    await fs.mkdir(path.dirname(paths.ownerLockPath), { recursive: true });
+    const record = JSON.stringify({
+      pid: 2_147_483_647,
+      createdAt: "2026-10-17T00:00:00.000Z",
+      configPath: paths.configPath,
+      startTime: 123,
+      processNamespace: {
+        host: os.hostname(),
+        platform: "win32",
+        identity: "fallback-pid-start:2147483647:123",
+      },
+    });
+    await fs.writeFile(paths.ownerLockPath, record);
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const boot = vi.spyOn(bootReader, "createManagedHandoffBootIdentityReader");
+    boot.mockReturnValue(() => ({
+      platform: "darwin",
+      identity: "01234567-89ab-cdef-0123-456789abcdef",
+    }));
+    readGatewayLockProcessNamespace();
+    platform.mockReturnValue("win32");
+    boot.mockReturnValue(() => {
+      throw new Error("Windows boot observation unavailable");
+    });
+    vi.spyOn(processIdentity, "getFileLockProcessStartTime").mockReturnValue(999);
+    const lock = await acquireForTest(env, { platform: "win32" });
+    try {
+      expect(lock).not.toBeNull();
+      expect(await fs.readFile(paths.ownerLockPath, "utf8")).not.toBe(record);
+    } finally {
+      await lock?.release();
     }
   });
 
